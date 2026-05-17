@@ -256,6 +256,7 @@ class CoVLAConfig:
     # a tuple/list of 3 floats (forward, lateral, height) for per-dimension normalization.
     diffusion_traj_scale: tuple = (20.0, 2.0, 0.5)
     diffusion_loss_bins: int = 5  # log noise MSE averaged over t bins (train)
+    train_viz_interval: int = 250  # visualize a training sample every N global steps
     diffusion_eval_num_samples: int = 8  # default K for eval image fan (set generate_eval_images diffusion_fan_k)
     diffusion_viz_num_samples: int = 1  # training viz (diffusion): N independent sample() curves + always Pred(x0_hat); N=0 → x0_hat only
     # Extra MSE(pred_trajectory, GT) inside trajectory_loss when using diffusion; pred is x0_hat from random t.
@@ -1372,7 +1373,7 @@ class CoVLAAgentPaper(nn.Module):
             
             if self.use_world_model:
                 gt_world = self.encode_global_clip_feature(next_images)
-                pred_world = F.normalize(self.world_head(query_outputs[:, -1, :]).float(), dim=-1)
+                pred_world = F.normalize(self.world_head(query_outputs[:, -1, :].float()).float(), dim=-1)
                 world_cosine = (pred_world * gt_world).sum(dim=-1).mean()
                 world_loss = 1.0 - world_cosine
                 current_frame = images[:, -1]
@@ -1632,6 +1633,10 @@ class CoVLATrainerPaper:
             [f"{g['lr']:.2e}" for g in self.optimizer.param_groups],
             "— [traj_diffusion, rest]" if len(self.optimizer.param_groups) > 1 else "",
         )
+        print(
+            f"  Train viz interval: {config.train_viz_interval}"
+            + (" (disabled)" if config.train_viz_interval <= 0 else " steps")
+        )
         self.scheduler = None  # Will be set in train()
         
         # Mixed precision
@@ -1839,8 +1844,8 @@ class CoVLATrainerPaper:
                         diff_bin_sum[bi] += mse_b[m].sum().item()
                         diff_bin_cnt[bi] += int(m.sum().item())
             
-            # Visualize every 500 steps
-            if global_step % 50 == 0:
+            viz_interval = self.config.train_viz_interval
+            if viz_interval > 0 and global_step % viz_interval == 0:
                 self._visualize_training_sample(batch, output, global_step)
         
         self._global_step = global_step
@@ -1905,6 +1910,9 @@ class CoVLATrainerPaper:
         # Re-compute prediction in eval mode (training output has dropout noise)
         images_input = batch['images'][0:1].to(self.device)  # (1, num_frames, C, H, W)
         gt_tensor = batch['trajectory'][0:1].to(self.device)
+        next_images = self._batch_next_images(batch)
+        if next_images is not None:
+            next_images = next_images[0:1]
         
         # With GT in forward: same as val — diffusion uses x0_hat (noise estimate), not full sample().
         # Without GT, diffusion would plot pure sample() which is often chaotic until sampling is well trained.
@@ -1915,6 +1923,7 @@ class CoVLATrainerPaper:
                 trajectories=gt_tensor,
                 ego_state=batch['ego_state'][0:1].to(self.device),
                 nav_cmd_idx=nav_cmd_idx,
+                next_images=next_images,
             )
         pred_traj = eval_output['pred_trajectory'][0].cpu().numpy()
         if self.model.config.use_diffusion_trajectory and hasattr(self.model.traj_diffusion, 'last_debug_info'):
@@ -2024,7 +2033,15 @@ class CoVLATrainerPaper:
             plot_trajectory_on_image(last_frame, x_t_viz, extrinsic, intrinsic, color='orange', linestyle=':', label=f'x_t (t={diff_ti})', ax=ax2, imshow_frame=False)
         ax2.legend(loc='upper right')
         samp_note = f" | ADE_s {ade_s:.2f}m" if ade_s is not None else ""
-        ax2.set_title(f"Current Frame | Nav: {nav_cmd} | ADE {ade:.2f}m | FDE {fde:.2f}m | {ego['vEgo']:.1f} m/s{samp_note}")
+        world_note = ""
+        if self.model.config.use_world_model and eval_output.get('world_cosine') is not None:
+            wcos = float(eval_output['world_cosine'])
+            wbase = float(eval_output['world_baseline_cosine'])
+            wld = float(eval_output['world_loss'])
+            world_note = f" | Wld {wld:.3f} Wcos {wcos:.3f} Wbase {wbase:.3f} WΔ {wcos - wbase:+.3f}"
+        ax2.set_title(
+            f"Current Frame | Nav: {nav_cmd} | ADE {ade:.2f}m | FDE {fde:.2f}m | {ego['vEgo']:.1f} m/s{samp_note}{world_note}"
+        )
         
         # Right: Bird's eye view
         ax3 = axes[2]
@@ -2063,6 +2080,8 @@ class CoVLATrainerPaper:
         plt.close(fig)
         
         # Print captions
+        if world_note:
+            print(f"🌍 World:{world_note.replace(' | ', ' ')}")
         print(f"📝 GT:   {caption[:500]}...")
         print(f"🤖 Pred: {pred_caption[:500]}...")
         
