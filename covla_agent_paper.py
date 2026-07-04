@@ -270,6 +270,11 @@ class CoVLAConfig:
     diffusion_cfg_scale: float = 1.0    # guidance scale for main prediction / evaluate() (1.0 = best ADE)
     diffusion_cfg_fan_scale: float = 0.7  # guidance scale for fan samples in generate_eval_images (<1.0 = more diversity)
     
+    # World model: predict next-frame global CLIP (CLS) feature after trajectory queries
+    use_world_model: bool = False
+    world_frame_offset: int = 1  # next frame at 2Hz
+    world_loss_weight: float = 0.5
+    
     @property
     def vision_encoder(self) -> str:
         return getattr(self, f"vision_encoder_{self.model_size}")
@@ -317,6 +322,7 @@ class CoVLADatasetPaper(Dataset):
             'total_candidates': 0,
             'insufficient_history': 0,
             'cross_video_boundary': 0,
+            'no_next_frame': 0,
             'incomplete_trajectory': 0,
             'absolute_too_large': 0,
             'delta_too_large': 0,
@@ -345,6 +351,17 @@ class CoVLADatasetPaper(Dataset):
             if len(set(video_dirs)) > 1:
                 filter_counts['cross_video_boundary'] += 1
                 continue
+            
+            next_image_path = None
+            if config.use_world_model:
+                next_idx = i + config.world_frame_offset
+                if next_idx >= len(image_files):
+                    filter_counts['no_next_frame'] += 1
+                    continue
+                if os.path.dirname(image_files[next_idx]) != video_dirs[0]:
+                    filter_counts['no_next_frame'] += 1
+                    continue
+                next_image_path = image_files[next_idx]
             
             state = states_data[i]
             trajectory = state.get('trajectory', [])
@@ -470,6 +487,7 @@ class CoVLADatasetPaper(Dataset):
             
             self.samples.append({
                 'image_paths': image_paths,  # All frames: [oldest, ..., current]
+                'next_image_path': next_image_path,
                 'trajectory': sampled_trajectory,
                 'trajectory_physics': trajectory_physics,  # Simulated from IMU (10 points or None)
                 'caption': full_caption,
@@ -487,6 +505,8 @@ class CoVLADatasetPaper(Dataset):
         print(f"   Total candidates: {total}")
         print(f"   ├─ Insufficient history: {filter_counts['insufficient_history']}")
         print(f"   ├─ Cross video boundary: {filter_counts['cross_video_boundary']}")
+        if self.config.use_world_model:
+            print(f"   ├─ No next frame: {filter_counts['no_next_frame']}")
         print(f"   ├─ Incomplete trajectory: {filter_counts['incomplete_trajectory']}")
         print(f"   ├─ Absolute value >200m: {filter_counts['absolute_too_large']}")
         print(f"   ├─ Delta >20m: {filter_counts['delta_too_large']}")
@@ -532,7 +552,6 @@ class CoVLADatasetPaper(Dataset):
                 transforms.ToTensor(),
                 transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
             ])
-        
         print(f"✓ {split.upper()} set: {len(self.samples)} samples")
     
     def __len__(self):
@@ -578,7 +597,7 @@ class CoVLADatasetPaper(Dataset):
         if traj_physics is not None:
             traj_physics = torch.tensor(traj_physics, dtype=torch.float32)  # (10, 3)
         
-        return {
+        out = {
             'images': images,  # (num_frames, C, H, W) - all frames [t-2, t-1, t]
             'trajectory': trajectory,
             'trajectory_physics': traj_physics,  # (10, 3) or None - simulated from IMU
@@ -590,6 +609,15 @@ class CoVLADatasetPaper(Dataset):
             'intrinsic_matrix': sample.get('intrinsic_matrix'),
             'image_paths': sample['image_paths'],  # All frame paths [t-2, t-1, t] for visualization
         }
+        if sample.get('next_image_path'):
+            try:
+                nimg = Image.open(sample['next_image_path']).convert('RGB')
+                out['next_image'] = self.transform(nimg)
+            except Exception:
+                out['next_image'] = torch.zeros(3, self.config.image_size, self.config.image_size)
+        elif self.config.use_world_model:
+            raise RuntimeError(f"sample {idx} missing next_image_path with use_world_model=True")
+        return out
 
 
 # =============================================================================
@@ -910,6 +938,15 @@ class CoVLAAgentPaper(nn.Module):
                 )
             self.traj_feat_projector = nn.Linear(self.llm_dim, config.distill_teacher_llm_dim)
         
+        # World model: 1 query after trajectory queries → global CLIP CLS feature
+        self.use_world_model = config.use_world_model
+        if self.use_world_model:
+            self.world_queries = nn.Parameter(torch.randn(1, 1, self.llm_dim) * 0.02)
+            self.world_head = nn.Linear(self.llm_dim, self.vision_dim)
+        else:
+            self.world_queries = None
+            self.world_head = None
+        
         # Loss weights
         self.smoothing_weight = config.smoothing_weight
         
@@ -933,6 +970,8 @@ class CoVLAAgentPaper(nn.Module):
             )
         else:
             print("  Trajectory: MLP (paper)")
+        if self.use_world_model:
+            print(f"  World model: next-frame CLIP CLS ({self.vision_dim}-d), offset={config.world_frame_offset}")
         print(f"  Total params: {total:,}")
         print(f"  Trainable: {trainable:,}")
     
@@ -980,6 +1019,10 @@ class CoVLAAgentPaper(nn.Module):
         if self.use_nav_cmd:
             trainable_state['nav_cmd_embedding'] = self.nav_cmd_embedding.state_dict()
         
+        if self.use_world_model:
+            trainable_state['world_queries'] = self.world_queries.data
+            trainable_state['world_head'] = self.world_head.state_dict()
+        
         # Save LoRA weights if using PEFT
         if hasattr(self.language_model, 'peft_config'):
             trainable_state['lora'] = {
@@ -1020,6 +1063,12 @@ class CoVLAAgentPaper(nn.Module):
         # Load nav_cmd_embedding if present
         if 'nav_cmd_embedding' in checkpoint and self.use_nav_cmd:
             self.nav_cmd_embedding.load_state_dict(checkpoint['nav_cmd_embedding'])
+        
+        if self.use_world_model:
+            if 'world_queries' in checkpoint:
+                self.world_queries.data = checkpoint['world_queries'].to(self.config.device)
+            if 'world_head' in checkpoint:
+                self.world_head.load_state_dict(checkpoint['world_head'])
         
         # Load LoRA weights (strict=False so quant buffers like .absmax/.quant_map from 4bit are OK if not in current model)
         if 'lora' in checkpoint and hasattr(self.language_model, 'peft_config'):
@@ -1070,6 +1119,11 @@ class CoVLAAgentPaper(nn.Module):
         
         return patch_tokens  # (batch, num_patches+1, vision_dim)
     
+    def encode_global_clip_feature(self, images: torch.Tensor) -> torch.Tensor:
+        """(B, C, H, W) → L2-normalized global CLIP CLS feature (B, vision_dim)."""
+        cls = self.encode_image(images)[:, 0, :]
+        return F.normalize(cls.float(), dim=-1)
+    
     def encode_temporal_images(self, images: torch.Tensor) -> torch.Tensor:
         """
         Encode multiple frames and concatenate them.
@@ -1107,6 +1161,7 @@ class CoVLAAgentPaper(nn.Module):
         trajectories: Optional[torch.Tensor] = None,
         ego_state: torch.Tensor = None,
         nav_cmd_idx: Optional[torch.Tensor] = None,
+        next_images: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """
         Forward pass for both training and inference.
@@ -1153,12 +1208,18 @@ class CoVLAAgentPaper(nn.Module):
         ).to(device)
         prompt_embeds = self.language_model.get_input_embeddings()(prompt_inputs.input_ids).to(device)
         
-        # Trajectory query tokens (paper: 10 learnable queries appended at end)
-        traj_queries = self.trajectory_queries.expand(batch_size, -1, -1)  # (batch, 10, llm_dim)
+        # Trajectory + optional world query tokens at sequence end
+        query_embeds = self.trajectory_queries.expand(batch_size, -1, -1)
+        if self.use_world_model:
+            query_embeds = torch.cat([
+                query_embeds,
+                self.world_queries.expand(batch_size, -1, -1),
+            ], dim=1)
+        num_query_tokens = query_embeds.shape[1]
         
         # Match dtypes and device (8-bit quantization can leave embeddings on CPU)
         vision_embeds = vision_embeds.to(device=device, dtype=prompt_embeds.dtype)
-        traj_queries = traj_queries.to(device=device, dtype=prompt_embeds.dtype)
+        query_embeds = query_embeds.to(device=device, dtype=prompt_embeds.dtype)
         speed_embeds = speed_embeds.to(device=device, dtype=prompt_embeds.dtype)
         if nav_embeds is not None:
             nav_embeds = nav_embeds.to(device=device, dtype=prompt_embeds.dtype)
@@ -1179,10 +1240,10 @@ class CoVLAAgentPaper(nn.Module):
         ).to(device)
         caption_embeds = self.language_model.get_input_embeddings()(caption_inputs.input_ids).to(device=device, dtype=prompt_embeds.dtype)
         
-        # Sequence: [vision] + [speed] + [nav_cmd?] + [prompt] + [caption] + [traj_queries]
+        # Sequence: [vision] + [speed] + [nav_cmd?] + [prompt] + [caption] + [query_embeds]
         if nav_embeds is not None:
             combined_embeds = torch.cat([
-                vision_embeds, speed_embeds, nav_embeds, prompt_embeds, caption_embeds, traj_queries
+                vision_embeds, speed_embeds, nav_embeds, prompt_embeds, caption_embeds, query_embeds
             ], dim=1)
             attention_mask = torch.cat([
                 torch.ones(batch_size, num_vision_tokens, device=device),
@@ -1190,19 +1251,19 @@ class CoVLAAgentPaper(nn.Module):
                 torch.ones(batch_size, 1, device=device),  # nav_cmd
                 prompt_inputs.attention_mask,
                 caption_inputs.attention_mask,
-                torch.ones(batch_size, self.num_trajectory_queries, device=device),
+                torch.ones(batch_size, num_query_tokens, device=device),
             ], dim=1)
             prefix_len = num_vision_tokens + 2 + prompt_inputs.input_ids.shape[1]  # +2 for speed + nav
         else:
             combined_embeds = torch.cat([
-                vision_embeds, speed_embeds, prompt_embeds, caption_embeds, traj_queries
+                vision_embeds, speed_embeds, prompt_embeds, caption_embeds, query_embeds
             ], dim=1)
             attention_mask = torch.cat([
                 torch.ones(batch_size, num_vision_tokens, device=device),
                 torch.ones(batch_size, 1, device=device),
                 prompt_inputs.attention_mask,
                 caption_inputs.attention_mask,
-                torch.ones(batch_size, self.num_trajectory_queries, device=device),
+                torch.ones(batch_size, num_query_tokens, device=device),
             ], dim=1)
             prefix_len = num_vision_tokens + 1 + prompt_inputs.input_ids.shape[1]
         
@@ -1217,8 +1278,9 @@ class CoVLAAgentPaper(nn.Module):
         # Get hidden states
         hidden_states = outputs.hidden_states[-1]  # (batch, seq_len, llm_dim)
         
-        # Extract trajectory query outputs (last 10 tokens as per Figure 5)
-        traj_query_outputs = hidden_states[:, -self.num_trajectory_queries:, :]  # (batch, 10, llm_dim)
+        # Extract query outputs: [traj_queries] then [world_query] when enabled
+        query_outputs = hidden_states[:, -num_query_tokens:, :]
+        traj_query_outputs = query_outputs[:, :self.num_trajectory_queries, :]
         
         traj_q = traj_query_outputs.float()
         trajectory_loss = None
@@ -1307,6 +1369,20 @@ class CoVLAAgentPaper(nn.Module):
             r2_loss = ce_none[r2_mask].mean()
             loss = loss + self.config.caption_r2_weight * r2_loss
             result['r2_loss'] = r2_loss
+            
+            if self.use_world_model:
+                gt_world = self.encode_global_clip_feature(next_images)
+                pred_world = F.normalize(self.world_head(query_outputs[:, -1, :]).float(), dim=-1)
+                world_cosine = (pred_world * gt_world).sum(dim=-1).mean()
+                world_loss = 1.0 - world_cosine
+                current_frame = images[:, -1]
+                cur_world = self.encode_global_clip_feature(current_frame)
+                world_baseline_cosine = (cur_world * gt_world).sum(dim=-1).mean()
+                result['world_loss'] = world_loss
+                result['world_cosine'] = world_cosine.detach()
+                result['world_baseline_cosine'] = world_baseline_cosine.detach()
+                loss = loss + self.config.world_loss_weight * world_loss
+            
             result['loss'] = loss
         
         if self.training and trajectories is not None:
@@ -1647,6 +1723,11 @@ class CoVLATrainerPaper:
             s += f"{train_metrics['distill_traj_feat_loss']:<10.4f}"
         return s
     
+    def _batch_next_images(self, batch: Dict) -> Optional[torch.Tensor]:
+        if not self.config.use_world_model:
+            return None
+        return batch['next_image'].to(self.device)
+    
     def train_epoch(self, dataloader: DataLoader) -> Dict[str, float]:
         """
         Train for one epoch.
@@ -1666,6 +1747,9 @@ class CoVLATrainerPaper:
         total_smooth_loss = 0
         total_distill_traj = 0
         total_distill_traj_feat = 0
+        total_world_loss = 0
+        total_world_cosine = 0
+        total_world_baseline = 0
         n_batches = 0
         global_step = getattr(self, '_global_step', -1)
         accum_steps = self.config.gradient_accumulation_steps
@@ -1679,6 +1763,7 @@ class CoVLATrainerPaper:
             captions = batch['caption']  # GT captions for both conditioning and loss
             ego_state = batch['ego_state'].to(self.device)
             nav_cmd_idx = batch['nav_cmd_idx'].to(self.device)
+            next_images = self._batch_next_images(batch)
             
             if self.scaler:
                 with torch.cuda.amp.autocast():
@@ -1688,6 +1773,7 @@ class CoVLATrainerPaper:
                         trajectories=trajectories,
                         ego_state=ego_state,
                         nav_cmd_idx=nav_cmd_idx,
+                        next_images=next_images,
                     )
                     distill_traj, distill_traj_feat = self._compute_distill_losses(
                         images, captions, ego_state, nav_cmd_idx, output
@@ -1712,6 +1798,7 @@ class CoVLATrainerPaper:
                     trajectories=trajectories,
                     ego_state=ego_state,
                     nav_cmd_idx=nav_cmd_idx,
+                    next_images=next_images,
                 )
                 distill_traj, distill_traj_feat = self._compute_distill_losses(
                     images, captions, ego_state, nav_cmd_idx, output
@@ -1734,6 +1821,10 @@ class CoVLATrainerPaper:
             total_smooth_loss += output.get('smoothing_loss', torch.tensor(0)).item()
             total_distill_traj += distill_traj.item()
             total_distill_traj_feat += distill_traj_feat.item()
+            if self.config.use_world_model:
+                total_world_loss += output['world_loss'].item()
+                total_world_cosine += output['world_cosine'].item()
+                total_world_baseline += output['world_baseline_cosine'].item()
             n_batches += 1
             global_step += 1
             
@@ -1759,7 +1850,7 @@ class CoVLATrainerPaper:
             for i in range(num_bins)
         ]
         
-        return {
+        metrics = {
             'loss': total_loss / n_batches,
             'trajectory_loss': total_traj_loss / n_batches,
             'caption_loss': total_caption_loss / n_batches,
@@ -1769,6 +1860,11 @@ class CoVLATrainerPaper:
             'distill_traj_feat_loss': total_distill_traj_feat / n_batches,
             'diffusion_bin_mse': diffusion_bin_mse,
         }
+        if self.config.use_world_model:
+            metrics['world_loss'] = total_world_loss / n_batches
+            metrics['world_cosine'] = total_world_cosine / n_batches
+            metrics['world_baseline_cosine'] = total_world_baseline / n_batches
+        return metrics
     
     def _visualize_training_sample(self, batch, output, step):
         """Visualize a training sample (first item in batch)."""
@@ -1999,9 +2095,11 @@ class CoVLATrainerPaper:
             captions = batch['caption']
             ego_state = batch['ego_state'].to(self.device)
             nav_cmd_idx = batch['nav_cmd_idx'].to(self.device)
+            next_images = self._batch_next_images(batch)
             
             output = self.model(images, captions=captions, trajectories=trajectories,
-                              ego_state=ego_state, nav_cmd_idx=nav_cmd_idx)
+                              ego_state=ego_state, nav_cmd_idx=nav_cmd_idx,
+                              next_images=next_images)
             
             total_loss += output['loss'].item()
             all_pred.append(output['pred_trajectory'].cpu())
@@ -2142,6 +2240,8 @@ class CoVLATrainerPaper:
             print(line)
         
         base = f"{'Epoch':<6}{'Loss':<10}{'Traj':<10}{'Cap':<10}{'R2':<10}{'Smooth':<10}"
+        if self.config.use_world_model:
+            base += f"{'Wld':<10}{'Wcos':<10}{'Wbase':<10}"
         header = base + self._distill_header_suffix() + f"{'Val':<10}{'ADE':<8}{'FDE':<8}"
         self._header = header
         print(header)
@@ -2175,8 +2275,12 @@ class CoVLATrainerPaper:
                           f"{train_metrics['trajectory_loss']:<10.4f}"
                           f"{train_metrics['caption_loss']:<10.4f}"
                           f"{train_metrics['r2_loss']:<10.4f}"
-                          f"{train_metrics['smoothing_loss']:<10.4f}"
-                          f"{self._distill_metrics_suffix(train_metrics)}"
+                          f"{train_metrics['smoothing_loss']:<10.4f}")
+                if self.config.use_world_model:
+                    summary += (f"{train_metrics.get('world_loss', 0):<10.4f}"
+                               f"{train_metrics.get('world_cosine', 0):<10.4f}"
+                               f"{train_metrics.get('world_baseline_cosine', 0):<10.4f}")
+                summary += (f"{self._distill_metrics_suffix(train_metrics)}"
                           f"{val_metrics['loss']:<10.4f}"
                           f"{val_metrics['ade']:<8.3f}{val_metrics['fde']:<8.3f}")
                 print(summary)
@@ -2203,8 +2307,12 @@ class CoVLATrainerPaper:
                           f"{train_metrics['trajectory_loss']:<10.4f}"
                           f"{train_metrics['caption_loss']:<10.4f}"
                           f"{train_metrics['r2_loss']:<10.4f}"
-                          f"{train_metrics['smoothing_loss']:<10.4f}"
-                          f"{self._distill_metrics_suffix(train_metrics)}")
+                          f"{train_metrics['smoothing_loss']:<10.4f}")
+                if self.config.use_world_model:
+                    summary += (f"{train_metrics.get('world_loss', 0):<10.4f}"
+                               f"{train_metrics.get('world_cosine', 0):<10.4f}"
+                               f"{train_metrics.get('world_baseline_cosine', 0):<10.4f}")
+                summary += self._distill_metrics_suffix(train_metrics)
                 print(summary)
                 self._epoch_summaries.append(summary)
                 if self.config.use_diffusion_trajectory:
