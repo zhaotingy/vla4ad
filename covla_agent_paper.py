@@ -611,6 +611,7 @@ class CoVLADatasetPaper(Dataset):
             'image_paths': sample['image_paths'],  # All frame paths [t-2, t-1, t] for visualization
         }
         if sample.get('next_image_path'):
+            out['next_image_path'] = sample['next_image_path']
             try:
                 nimg = Image.open(sample['next_image_path']).convert('RGB')
                 out['next_image'] = self.transform(nimg)
@@ -2616,30 +2617,43 @@ def visualize_dataset_sample(dataset, sample_idx: int):
     # Denormalize ego state
     ego = denormalize_ego_state(ego_state_raw)
     
-    # Create figure - 3 panels
+    # Create figure - 2x2 panels
     num_frames = len(sample['image_paths'])
-    fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+    fig, axes = plt.subplots(2, 2, figsize=(12, 10))
+    axes = axes.flatten()
     
-    # Left: First frame (history, t-1s)
+    # Top-left: First frame (history, t-1s)
     axes[0].imshow(first_frame)
     axes[0].set_title(f"First Frame (t-{num_frames-1}×0.5s)")
     axes[0].axis('off')
     
-    # Middle: Current frame with trajectory
+    # Top-right: Current frame with trajectory
     plot_trajectory_on_image(last_frame, trajectory, extrinsic, intrinsic, 
                              color='lime', label='GT Trajectory', ax=axes[1])
     axes[1].set_title(f"Current Frame | {ego['vEgo']:.1f} m/s | Steer: {ego['steeringAngleDeg']:.0f}°")
     axes[1].legend(loc='upper right')
     
-    # Right: Bird's eye view
-    axes[2].plot(trajectory[:, 0], trajectory[:, 1], 'g-o', markersize=4, label='Trajectory')
-    axes[2].scatter([0], [0], c='red', s=100, marker='*', label='Ego', zorder=5)
-    axes[2].set_xlabel('Forward (m)')
-    axes[2].set_ylabel('Lateral (m)')
-    axes[2].set_title(f"Bird's Eye View ({len(trajectory)} points)")
-    axes[2].legend()
-    axes[2].grid(True, alpha=0.3)
-    axes[2].set_aspect('equal')
+    # Bottom-left: Next frame (world model target)
+    next_frame = _load_next_frame(sample)
+    offset = getattr(dataset.config, 'world_frame_offset', 1)
+    if next_frame is not None:
+        axes[2].imshow(next_frame)
+        axes[2].set_title(f"Next Frame (world target, t+{offset}×0.5s)")
+    else:
+        axes[2].text(0.5, 0.5, "No next frame\n(use_world_model=False)",
+                     ha='center', va='center', transform=axes[2].transAxes)
+        axes[2].set_title("Next Frame (unavailable)")
+    axes[2].axis('off')
+    
+    # Bottom-right: Bird's eye view
+    axes[3].plot(trajectory[:, 0], trajectory[:, 1], 'g-o', markersize=4, label='Trajectory')
+    axes[3].scatter([0], [0], c='red', s=100, marker='*', label='Ego', zorder=5)
+    axes[3].set_xlabel('Forward (m)')
+    axes[3].set_ylabel('Lateral (m)')
+    axes[3].set_title(f"Bird's Eye View ({len(trajectory)} points)")
+    axes[3].legend()
+    axes[3].grid(True, alpha=0.3)
+    axes[3].set_aspect('equal')
     
     plt.suptitle(f"Dataset sample {sample_idx}", fontsize=12)
     plt.tight_layout()
@@ -2786,6 +2800,14 @@ def _load_frames(sample, debug=False):
     first_frame = np.array(Image.open(sample['image_paths'][0]).convert('RGB'))
     last_frame = np.array(Image.open(sample['image_paths'][-1]).convert('RGB'))
     return first_frame, last_frame
+
+
+def _load_next_frame(sample):
+    """Load the world-model target (next) frame, or None if unavailable (use_world_model=False)."""
+    path = sample.get('next_image_path')
+    if not path:
+        return None
+    return np.array(Image.open(path).convert('RGB'))
 
 
 def _predict_sample(model, sample, caption_mode="pred", debug=False):
