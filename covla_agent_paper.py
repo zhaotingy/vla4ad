@@ -1137,9 +1137,8 @@ class CoVLAAgentPaper(nn.Module):
         return patch_tokens  # (batch, num_patches+1, vision_dim)
     
     def encode_clip_patch_features(self, images: torch.Tensor) -> torch.Tensor:
-        """(B, C, H, W) → L2-normalized CLIP patch tokens without CLS (B, P, vision_dim)."""
-        patch_tokens = self.encode_image(images)[:, 1:, :]
-        return F.normalize(patch_tokens.float(), dim=-1)
+        """(B, C, H, W) → raw CLIP patch tokens without CLS (B, P, vision_dim)."""
+        return self.encode_image(images)[:, 1:, :].float()
     
     def encode_temporal_images(self, images: torch.Tensor) -> torch.Tensor:
         """
@@ -1391,18 +1390,16 @@ class CoVLAAgentPaper(nn.Module):
                 world_query_outputs = query_outputs[:, self.num_trajectory_queries:, :]
                 current_frame = images[:, -1]
                 gt_world = self.encode_clip_patch_features(next_images)
-                pred_world = F.normalize(self.world_head(world_query_outputs.float()).float(), dim=-1)
+                pred_world = self.world_head(world_query_outputs.float()).float()
                 if pred_world.shape[1] != gt_world.shape[1]:
                     raise RuntimeError(
                         f"world patch query count {pred_world.shape[1]} != target patch count {gt_world.shape[1]}"
                     )
-                world_cosine = (pred_world * gt_world).sum(dim=-1).mean()
+                world_loss = F.smooth_l1_loss(pred_world, gt_world)
                 cur_world = self.encode_clip_patch_features(current_frame)
-                world_baseline_cosine = (cur_world * gt_world).sum(dim=-1).mean()
-                world_loss = 1.0 - world_cosine
+                world_baseline = F.smooth_l1_loss(cur_world, gt_world)
                 result['world_loss'] = world_loss
-                result['world_cosine'] = world_cosine.detach()
-                result['world_baseline_cosine'] = world_baseline_cosine.detach()
+                result['world_baseline'] = world_baseline.detach()
                 loss = loss + self.config.world_loss_weight * world_loss
             
             result['loss'] = loss
@@ -1774,7 +1771,6 @@ class CoVLATrainerPaper:
         total_distill_traj = 0
         total_distill_traj_feat = 0
         total_world_loss = 0
-        total_world_cosine = 0
         total_world_baseline = 0
         n_batches = 0
         global_step = getattr(self, '_global_step', -1)
@@ -1849,8 +1845,7 @@ class CoVLATrainerPaper:
             total_distill_traj_feat += distill_traj_feat.item()
             if self.config.use_world_model:
                 total_world_loss += output['world_loss'].item()
-                total_world_cosine += output['world_cosine'].item()
-                total_world_baseline += output['world_baseline_cosine'].item()
+                total_world_baseline += output['world_baseline'].item()
             n_batches += 1
             global_step += 1
             
@@ -1888,8 +1883,7 @@ class CoVLATrainerPaper:
         }
         if self.config.use_world_model:
             metrics['world_loss'] = total_world_loss / n_batches
-            metrics['world_cosine'] = total_world_cosine / n_batches
-            metrics['world_baseline_cosine'] = total_world_baseline / n_batches
+            metrics['world_baseline'] = total_world_baseline / n_batches
         return metrics
     
     def _visualize_training_sample(self, batch, output, step):
@@ -2055,11 +2049,10 @@ class CoVLATrainerPaper:
         ax2.legend(loc='upper right')
         samp_note = f" | ADE_s {ade_s:.2f}m" if ade_s is not None else ""
         world_note = ""
-        if self.model.config.use_world_model and eval_output.get('world_cosine') is not None:
-            wcos = float(eval_output['world_cosine'])
-            wbase = float(eval_output['world_baseline_cosine'])
+        if self.model.config.use_world_model and eval_output.get('world_baseline') is not None:
             wld = float(eval_output['world_loss'])
-            world_note = f" | Wld {wld:.3f} Wcos {wcos:.3f} Wbase {wbase:.3f} WΔ {wcos - wbase:+.3f}"
+            wbase = float(eval_output['world_baseline'])
+            world_note = f" | Wld {wld:.3f} Wbase {wbase:.3f} WΔ {wbase - wld:+.3f}"
         ax2.set_title(
             f"Current Frame | Nav: {nav_cmd} | ADE {ade:.2f}m | FDE {fde:.2f}m | {ego['vEgo']:.1f} m/s{samp_note}{world_note}"
         )
@@ -2281,7 +2274,7 @@ class CoVLATrainerPaper:
         
         base = f"{'Epoch':<6}{'Loss':<10}{'Traj':<10}{'Cap':<10}{'R2':<10}{'Smooth':<10}"
         if self.config.use_world_model:
-            base += f"{'Wld':<10}{'Wcos':<10}{'Wbase':<10}"
+            base += f"{'Wld':<10}{'Wbase':<10}"
         header = base + self._distill_header_suffix() + f"{'Val':<10}{'ADE':<8}{'FDE':<8}"
         self._header = header
         print(header)
@@ -2318,8 +2311,7 @@ class CoVLATrainerPaper:
                           f"{train_metrics['smoothing_loss']:<10.4f}")
                 if self.config.use_world_model:
                     summary += (f"{train_metrics.get('world_loss', 0):<10.4f}"
-                               f"{train_metrics.get('world_cosine', 0):<10.4f}"
-                               f"{train_metrics.get('world_baseline_cosine', 0):<10.4f}")
+                               f"{train_metrics.get('world_baseline', 0):<10.4f}")
                 summary += (f"{self._distill_metrics_suffix(train_metrics)}"
                           f"{val_metrics['loss']:<10.4f}"
                           f"{val_metrics['ade']:<8.3f}{val_metrics['fde']:<8.3f}")
@@ -2350,8 +2342,7 @@ class CoVLATrainerPaper:
                           f"{train_metrics['smoothing_loss']:<10.4f}")
                 if self.config.use_world_model:
                     summary += (f"{train_metrics.get('world_loss', 0):<10.4f}"
-                               f"{train_metrics.get('world_cosine', 0):<10.4f}"
-                               f"{train_metrics.get('world_baseline_cosine', 0):<10.4f}")
+                               f"{train_metrics.get('world_baseline', 0):<10.4f}")
                 summary += self._distill_metrics_suffix(train_metrics)
                 print(summary)
                 self._epoch_summaries.append(summary)
