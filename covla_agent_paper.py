@@ -271,7 +271,7 @@ class CoVLAConfig:
     diffusion_cfg_scale: float = 1.0    # guidance scale for main prediction / evaluate() (1.0 = best ADE)
     diffusion_cfg_fan_scale: float = 0.7  # guidance scale for fan samples in generate_eval_images (<1.0 = more diversity)
     
-    # World model: predict next-frame global CLIP (CLS) feature after trajectory queries
+    # World model: predict future CLIP patch tokens after trajectory queries (0.5s @ 2Hz).
     use_world_model: bool = False
     world_frame_offset: int = 1  # next frame at 2Hz
     world_loss_weight: float = 0.5
@@ -939,12 +939,17 @@ class CoVLAAgentPaper(nn.Module):
                 )
             self.traj_feat_projector = nn.Linear(self.llm_dim, config.distill_teacher_llm_dim)
         
-        # World model: 1 query after trajectory queries → global CLIP CLS feature
+        # World model: action-first future CLIP patch prediction after trajectory queries.
         self.use_world_model = config.use_world_model
         if self.use_world_model:
-            self.world_queries = nn.Parameter(torch.randn(1, 1, self.llm_dim) * 0.02)
+            patch_size = int(getattr(self.vision_encoder.config.vision_config, "patch_size", 14))
+            self.num_clip_patches = (config.image_size // patch_size) ** 2
+            self.num_world_queries = self.num_clip_patches
+            self.world_queries = nn.Parameter(torch.randn(1, self.num_world_queries, self.llm_dim) * 0.02)
             self.world_head = nn.Linear(self.llm_dim, self.vision_dim)
         else:
+            self.num_clip_patches = 0
+            self.num_world_queries = 0
             self.world_queries = None
             self.world_head = None
         
@@ -972,7 +977,10 @@ class CoVLAAgentPaper(nn.Module):
         else:
             print("  Trajectory: MLP (paper)")
         if self.use_world_model:
-            print(f"  World model: next-frame CLIP CLS ({self.vision_dim}-d), offset={config.world_frame_offset}")
+            print(
+                f"  World model: next-frame CLIP patch tokens "
+                f"({self.num_world_queries}×{self.vision_dim}), offset={config.world_frame_offset}"
+            )
         print(f"  Total params: {total:,}")
         print(f"  Trainable: {trainable:,}")
     
@@ -1067,7 +1075,14 @@ class CoVLAAgentPaper(nn.Module):
         
         if self.use_world_model:
             if 'world_queries' in checkpoint:
-                self.world_queries.data = checkpoint['world_queries'].to(self.config.device)
+                saved_queries = checkpoint['world_queries']
+                if saved_queries.shape == self.world_queries.data.shape:
+                    self.world_queries.data = saved_queries.to(self.config.device)
+                else:
+                    print(
+                        "  Skipping world_queries: checkpoint shape "
+                        f"{tuple(saved_queries.shape)} != current {tuple(self.world_queries.data.shape)}"
+                    )
             if 'world_head' in checkpoint:
                 self.world_head.load_state_dict(checkpoint['world_head'])
         
@@ -1120,10 +1135,10 @@ class CoVLAAgentPaper(nn.Module):
         
         return patch_tokens  # (batch, num_patches+1, vision_dim)
     
-    def encode_global_clip_feature(self, images: torch.Tensor) -> torch.Tensor:
-        """(B, C, H, W) → L2-normalized global CLIP CLS feature (B, vision_dim)."""
-        cls = self.encode_image(images)[:, 0, :]
-        return F.normalize(cls.float(), dim=-1)
+    def encode_clip_patch_features(self, images: torch.Tensor) -> torch.Tensor:
+        """(B, C, H, W) → L2-normalized CLIP patch tokens without CLS (B, P, vision_dim)."""
+        patch_tokens = self.encode_image(images)[:, 1:, :]
+        return F.normalize(patch_tokens.float(), dim=-1)
     
     def encode_temporal_images(self, images: torch.Tensor) -> torch.Tensor:
         """
@@ -1372,13 +1387,18 @@ class CoVLAAgentPaper(nn.Module):
             result['r2_loss'] = r2_loss
             
             if self.use_world_model:
-                gt_world = self.encode_global_clip_feature(next_images)
-                pred_world = F.normalize(self.world_head(query_outputs[:, -1, :].float()).float(), dim=-1)
-                world_cosine = (pred_world * gt_world).sum(dim=-1).mean()
-                world_loss = 1.0 - world_cosine
+                world_query_outputs = query_outputs[:, self.num_trajectory_queries:, :]
                 current_frame = images[:, -1]
-                cur_world = self.encode_global_clip_feature(current_frame)
+                gt_world = self.encode_clip_patch_features(next_images)
+                pred_world = F.normalize(self.world_head(world_query_outputs.float()).float(), dim=-1)
+                if pred_world.shape[1] != gt_world.shape[1]:
+                    raise RuntimeError(
+                        f"world patch query count {pred_world.shape[1]} != target patch count {gt_world.shape[1]}"
+                    )
+                world_cosine = (pred_world * gt_world).sum(dim=-1).mean()
+                cur_world = self.encode_clip_patch_features(current_frame)
                 world_baseline_cosine = (cur_world * gt_world).sum(dim=-1).mean()
+                world_loss = 1.0 - world_cosine
                 result['world_loss'] = world_loss
                 result['world_cosine'] = world_cosine.detach()
                 result['world_baseline_cosine'] = world_baseline_cosine.detach()
