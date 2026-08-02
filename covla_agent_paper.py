@@ -2001,11 +2001,12 @@ class CoVLATrainerPaper:
         # Get physics trajectory (always available like gt_traj)
         traj_physics = batch['trajectory_physics'][0].cpu().numpy()
         
-        # Create figure: 3 panels [First Frame | Current Frame | Bird's Eye View]
+        # Create figure: 2x2 panels [First Frame | Current Frame | Next Frame | Bird's Eye View]
         has_diff_viz = self.model.config.use_diffusion_trajectory and output.get('diffusion_t') is not None
-        fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+        fig, axes = plt.subplots(2, 2, figsize=(12, 10))
+        axes = axes.flatten()
         
-        # Left: First frame (t-1s)
+        # Top-left: First frame (t-1s)
         ax1 = axes[0]
         ax1.imshow(first_frame)
         ax1.set_title(f"First Frame (t-1s)")
@@ -2023,7 +2024,7 @@ class CoVLATrainerPaper:
             x_t_viz = output['diffusion_x_t'][0].cpu().numpy()
             diff_title_extra = f" | t={diff_ti}/{diff.num_timesteps} sig={s_w:.2f} noise={n_w:.2f} ᾱT={sqrt_acp_arr[-1]**2:.3f}"
         
-        # Middle: Current frame with trajectory
+        # Top-right: Current frame with trajectory
         ax2 = axes[1]
         plot_trajectory_on_image(last_frame, gt_traj, extrinsic, intrinsic, color='green', label='GT', ax=ax2, imshow_frame=True)
         pred_lbl = "Pred (x0_hat)" if self.model.config.use_diffusion_trajectory else "Pred"
@@ -2057,8 +2058,16 @@ class CoVLATrainerPaper:
             f"Current Frame | Nav: {nav_cmd} | ADE {ade:.2f}m | FDE {fde:.2f}m | {ego['vEgo']:.1f} m/s{samp_note}{world_note}"
         )
         
-        # Right: Bird's eye view
-        ax3 = axes[2]
+        # Bottom-left: Next frame (world model target)
+        ax_next = axes[2]
+        next_frame = np.array(Image.open(batch['next_image_path'][0]).convert('RGB'))
+        offset = getattr(self.model.config, 'world_frame_offset', 1)
+        ax_next.imshow(next_frame)
+        ax_next.set_title(f"Next Frame (world target, t+{offset}×0.5s){world_note}")
+        ax_next.axis('off')
+        
+        # Bottom-right: Bird's eye view
+        ax3 = axes[3]
         ax3.plot(gt_traj[:, 0], gt_traj[:, 1], 'g-o', markersize=5, label='GT')
         ax3.plot(pred_traj[:, 0], pred_traj[:, 1], 'r-o', markersize=5, label=pred_lbl)
         if teacher_traj is not None:
