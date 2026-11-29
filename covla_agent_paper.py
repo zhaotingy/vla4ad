@@ -2810,9 +2810,20 @@ def _load_next_frame(sample):
     return np.array(Image.open(path).convert('RGB'))
 
 
-def _predict_sample(model, sample, caption_mode="pred", debug=False):
+def _predict_sample(
+    model,
+    sample,
+    caption_mode="pred",
+    debug=False,
+    speed: Optional[float] = None,
+    nav_cmd: Optional[str] = None,
+):
     """
     Run inference on a dataset sample. Returns dict with all needed data.
+
+    ``speed`` (m/s) and ``nav_cmd`` optionally override the sample inputs without
+    modifying the sample. Navigation accepts LEFT/RIGHT/STRAIGHT or "turn left"/
+    "turn right", case-insensitively.
     
     Returns:
         dict with: first_frame, last_frame, gt_traj, pred_traj, trajectory_physics, extrinsic, intrinsic, 
@@ -2827,8 +2838,32 @@ def _predict_sample(model, sample, caption_mode="pred", debug=False):
     intrinsic = _to_numpy(sample['intrinsic_matrix'])
     ego_state = sample['ego_state']  # (3,) tensor: [vEgo/30, aEgo/5, steering/500]
     gt_caption = sample.get('caption', '')
-    nav_cmd = sample['nav_cmd']
+    effective_nav_cmd = sample['nav_cmd']
     nav_cmd_idx = sample['nav_cmd_idx']
+
+    if speed is not None:
+        speed = float(speed)
+        if not np.isfinite(speed):
+            raise ValueError(f"speed must be finite, got {speed}")
+        ego_state = torch.as_tensor(ego_state).clone()
+        ego_state[0] = speed / EGO_STATE_SCALES['vEgo']
+
+    if nav_cmd is not None:
+        nav_key = str(nav_cmd).strip().lower()
+        nav_aliases = {
+            'left': 'LEFT',
+            'turn left': 'LEFT',
+            'right': 'RIGHT',
+            'turn right': 'RIGHT',
+            'straight': 'STRAIGHT',
+        }
+        if nav_key not in nav_aliases:
+            raise ValueError(
+                "nav_cmd must be LEFT, RIGHT, STRAIGHT, 'turn left', or 'turn right'"
+            )
+        effective_nav_cmd = nav_aliases[nav_key]
+        nav_cmd_idx = torch.tensor(NAV_CMD_TO_IDX[effective_nav_cmd], dtype=torch.long)
+    nav_cmd = effective_nav_cmd
     
     # Physics-based trajectory (from IMU simulation)
     traj_physics = sample.get('trajectory_physics')
@@ -2879,9 +2914,14 @@ def visualize(
     idx: int = 0,
     caption_mode: str = "pred",
     diffusion_fan_k: Optional[int] = None,
+    speed: Optional[float] = None,
+    nav_cmd: Optional[str] = None,
 ):
     """
     Visualize model prediction on a dataset sample (matplotlib).
+
+    ``speed`` (m/s) and ``nav_cmd`` override one sample's inference inputs. When
+    omitted, the original dataset values are used.
     
     With ``use_diffusion_trajectory``, optional K extra DDPM samples (fan) on camera + BEV.
     ``diffusion_fan_k=None`` uses ``config.diffusion_eval_num_samples``; set ``0`` to disable.
@@ -2890,11 +2930,18 @@ def visualize(
         visualize(model, val_dataset, idx=0)
         visualize(model, val_dataset, idx=10, caption_mode="gt")
         visualize(model, val_dataset, idx=0, diffusion_fan_k=8)
+        visualize(model, val_dataset, idx=0, speed=10, nav_cmd="turn left")
     """
     import matplotlib.pyplot as plt
     
     sample = dataset[idx]
-    r = _predict_sample(model, sample, caption_mode)
+    r = _predict_sample(
+        model,
+        sample,
+        caption_mode,
+        speed=speed,
+        nav_cmd=nav_cmd,
+    )
     
     use_d = getattr(model.config, "use_diffusion_trajectory", False)
     if diffusion_fan_k is None:
