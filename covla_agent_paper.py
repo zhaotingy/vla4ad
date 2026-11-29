@@ -271,7 +271,11 @@ class CoVLAConfig:
     diffusion_cfg_scale: float = 1.0    # guidance scale for main prediction / evaluate() (1.0 = best ADE)
     diffusion_cfg_fan_scale: float = 0.7  # guidance scale for fan samples in generate_eval_images (<1.0 = more diversity)
     
-    # World model: predict future CLIP patch tokens after trajectory queries (0.5s @ 2Hz).
+    visual_backbone: str = "clip"  # "clip" or "shared_vae"
+    vae_checkpoint: str = "stabilityai/sd-vae-ft-mse"
+    output_dir: str = "."
+
+    # World model: predict future visual tokens after trajectory queries (0.5s @ 2Hz).
     use_world_model: bool = False
     world_frame_offset: int = 1  # next frame at 2Hz
     world_loss_weight: float = 0.5
@@ -517,7 +521,10 @@ class CoVLADatasetPaper(Dataset):
         print(f"   ✓ Passed: {passed} ({100*passed/total:.1f}%)")
         print(f"   ✗ Filtered: {filtered} ({100*filtered/total:.1f}%)")
         num_frames = config.num_history_frames + 1
-        tokens_per_frame = 50 if 'base' in config.vision_encoder else 257
+        if config.visual_backbone == "shared_vae":
+            tokens_per_frame = (config.image_size // 8) ** 2
+        else:
+            tokens_per_frame = 50 if 'base' in config.vision_encoder else 257
         print(f"   📹 Temporal: {num_frames} frames/sample ({num_frames} × {tokens_per_frame} = {num_frames * tokens_per_frame} tokens)")
         print(f"   📝 CoT R2 (EMMA-style): R2 then caption")
         
@@ -539,20 +546,16 @@ class CoVLADatasetPaper(Dataset):
         else:  # test
             self.samples = self.samples[val_end:]
         
-        # Image transforms: add color jitter for training augmentation
+        resize = transforms.Resize((config.image_size, config.image_size))
+        to_tensor = transforms.ToTensor()
+        normalize = transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
+        clean_transform = transforms.Compose([resize, to_tensor, normalize])
+        self.transform = clean_transform
         if split == "train" and config.augment_image:
-            self.transform = transforms.Compose([
-                transforms.Resize((config.image_size, config.image_size)),
-                transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05),
-                transforms.ToTensor(),
-                transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
-            ])
-        else:
-            self.transform = transforms.Compose([
-                transforms.Resize((config.image_size, config.image_size)),
-                transforms.ToTensor(),
-                transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
-            ])
+            jitter = transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05)
+            self.transform = transforms.Compose([resize, jitter, to_tensor, normalize])
+        # The RGB prediction target is the actual next frame, including its original colors.
+        self.next_transform = clean_transform if config.visual_backbone == "shared_vae" else self.transform
         print(f"✓ {split.upper()} set: {len(self.samples)} samples")
     
     def __len__(self):
@@ -614,7 +617,7 @@ class CoVLADatasetPaper(Dataset):
             out['next_image_path'] = sample['next_image_path']
             try:
                 nimg = Image.open(sample['next_image_path']).convert('RGB')
-                out['next_image'] = self.transform(nimg)
+                out['next_image'] = self.next_transform(nimg)
             except Exception:
                 out['next_image'] = torch.zeros(3, self.config.image_size, self.config.image_size)
         elif self.config.use_world_model:
@@ -836,9 +839,23 @@ class CoVLAAgentPaper(nn.Module):
         
         # Vision Encoder
         print("Loading Vision Encoder...")
-        from transformers import CLIPModel, CLIPProcessor
-        self.vision_encoder = CLIPModel.from_pretrained(config.vision_encoder)
-        self.vision_processor = CLIPProcessor.from_pretrained(config.vision_encoder)
+        self.shared_vae = config.visual_backbone == "shared_vae"
+        if self.shared_vae:
+            from diffusers import AutoencoderKL
+            self.vision_encoder = AutoencoderKL.from_pretrained(config.vae_checkpoint)
+            channels = self.vision_encoder.config.block_out_channels
+            stride = 2 ** (len(channels) - 1)
+            if config.image_size % stride:
+                raise ValueError(f"image_size must be divisible by VAE stride {stride}")
+            self.grid_size = config.image_size // stride
+            self.vision_dim = channels[-1]
+        elif config.visual_backbone == "clip":
+            from transformers import CLIPModel, CLIPProcessor
+            self.vision_encoder = CLIPModel.from_pretrained(config.vision_encoder)
+            self.vision_processor = CLIPProcessor.from_pretrained(config.vision_encoder)
+            self.vision_dim = self.vision_encoder.config.vision_config.hidden_size
+        else:
+            raise ValueError(f"Unknown visual_backbone: {config.visual_backbone}")
         
         # Freeze vision encoder
         for param in self.vision_encoder.parameters():
@@ -882,12 +899,19 @@ class CoVLAAgentPaper(nn.Module):
         
         # Dimensions
         # Use hidden_size from vision model (patch tokens), not projection_dim (CLS only)
-        self.vision_dim = self.vision_encoder.config.vision_config.hidden_size  # 768 (base) or 1024 (large)
         self.llm_dim = self.language_model.config.hidden_size  # 2048 (TinyLlama) or 4096 (Llama-2)
         
         # Vision projection to LLM space (projects each patch token)
         self.vision_projection = nn.Linear(self.vision_dim, self.llm_dim)
         
+        if self.shared_vae:
+            self.spatial_position = nn.Parameter(torch.randn(1, self.grid_size ** 2, self.llm_dim) * 0.02)
+            # Three full grids plus world queries make training sequences >3k tokens.
+            if config.device == "cuda":
+                self.language_model.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": False}
+                )
+
         # Trajectory query tokens (paper: learnable queries for trajectory prediction)
         self.num_trajectory_queries = config.trajectory_points  # 10 queries for 10 waypoints
         self.trajectory_queries = nn.Parameter(
@@ -940,14 +964,19 @@ class CoVLAAgentPaper(nn.Module):
                 )
             self.traj_feat_projector = nn.Linear(self.llm_dim, config.distill_teacher_llm_dim)
         
-        # World model: action-first future CLIP patch prediction after trajectory queries.
+        # The world queries follow the trajectory queries in the causal sequence.
         self.use_world_model = config.use_world_model
         if self.use_world_model:
-            patch_size = int(getattr(self.vision_encoder.config.vision_config, "patch_size", 14))
-            self.num_clip_patches = (config.image_size // patch_size) ** 2
-            self.num_world_queries = self.num_clip_patches
+            if self.shared_vae:
+                self.num_world_queries = self.grid_size ** 2
+                target_dim = self.vision_encoder.config.latent_channels
+            else:
+                patch_size = self.vision_encoder.config.vision_config.patch_size
+                self.num_clip_patches = (config.image_size // patch_size) ** 2
+                self.num_world_queries = self.num_clip_patches
+                target_dim = self.vision_dim
             self.world_queries = nn.Parameter(torch.randn(1, self.num_world_queries, self.llm_dim) * 0.02)
-            self.world_head = nn.Linear(self.llm_dim, self.vision_dim)
+            self.world_head = nn.Linear(self.llm_dim, target_dim)
         else:
             self.num_clip_patches = 0
             self.num_world_queries = 0
@@ -962,7 +991,7 @@ class CoVLAAgentPaper(nn.Module):
         trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
         model_type = config.model_size.upper()
         print(f"✓ CoVLA-Agent initialized ({model_type})")
-        print(f"  Vision: {config.vision_encoder}")
+        print(f"  Vision: {config.vae_checkpoint if self.shared_vae else config.vision_encoder}")
         print(f"  Language: {config.language_model}")
         print(f"  Ego state: {'extended (vEgo, aEgo, steering)' if config.use_extended_ego_state else 'speed only'}")
         print(f"  Nav command: {'enabled (LEFT/RIGHT/STRAIGHT)' if config.use_nav_cmd else 'disabled'}")
@@ -979,8 +1008,8 @@ class CoVLAAgentPaper(nn.Module):
             print("  Trajectory: MLP (paper)")
         if self.use_world_model:
             print(
-                f"  World model: next-frame CLIP patch tokens "
-                f"({self.num_world_queries}×{self.vision_dim}), offset={config.world_frame_offset}"
+                f"  World model: next-frame {config.visual_backbone} target "
+                f"({self.num_world_queries}×{target_dim}), offset={config.world_frame_offset}"
             )
         print(f"  Total params: {total:,}")
         print(f"  Trainable: {trainable:,}")
@@ -1017,6 +1046,8 @@ class CoVLAAgentPaper(nn.Module):
             'trajectory_queries': self.trajectory_queries.data,
             'config': self.config,
         }
+        if self.shared_vae:
+            trainable_state['spatial_position'] = self.spatial_position.detach()
         if self.use_diffusion_trajectory:
             trainable_state['traj_diffusion'] = self.traj_diffusion.state_dict()
         else:
@@ -1054,6 +1085,12 @@ class CoVLAAgentPaper(nn.Module):
         """
         checkpoint = torch.load(path, map_location=self.config.device)
         
+        saved_backbone = getattr(checkpoint.get('config'), 'visual_backbone', 'clip')
+        if saved_backbone != self.config.visual_backbone:
+            raise ValueError(f"Checkpoint uses {saved_backbone}, model uses {self.config.visual_backbone}")
+        if self.shared_vae:
+            with torch.no_grad():
+                self.spatial_position.copy_(checkpoint['spatial_position'])
         self.vision_projection.load_state_dict(checkpoint['vision_projection'])
         self.speed_embedding.load_state_dict(checkpoint['speed_embedding'])
         self.trajectory_queries.data = checkpoint['trajectory_queries'].to(self.config.device)
@@ -1101,6 +1138,24 @@ class CoVLAAgentPaper(nn.Module):
         
         print(f"✓ Loaded trainable weights from: {path}")
     
+    @staticmethod
+    def _camera_rgb(images):
+        # The dataset supplies ImageNet-normalized RGB for both encoders.
+        mean = images.new_tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+        std = images.new_tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+        return (images * std + mean).clamp(0, 1)
+
+    @torch.no_grad()
+    def _vae_world_target(self, images):
+        pixels = self._camera_rgb(images) * 2 - 1
+        # Use raw posterior means throughout; the VAE decoder expects these units.
+        return self.vision_encoder.encode(pixels).latent_dist.mean.float()
+
+    @torch.no_grad()
+    def decode_world_latent(self, latent):
+        rgb = self.vision_encoder.decode(latent.to(self.vision_encoder.dtype)).sample
+        return (rgb.float() / 2 + 0.5).clamp(0, 1)
+
     def encode_image(self, images: torch.Tensor) -> torch.Tensor:
         """
         Encode images using vision encoder.
@@ -1113,6 +1168,15 @@ class CoVLAAgentPaper(nn.Module):
         """
         device = images.device
         
+        if self.shared_vae:
+            with torch.no_grad():
+                encoder = self.vision_encoder.encoder
+                features = encoder.conv_in(self._camera_rgb(images) * 2 - 1)
+                for block in encoder.down_blocks:
+                    features = block(features)
+                features = encoder.mid_block(features)
+            return features.flatten(2).transpose(1, 2)
+
         # Convert to PIL for processor
         pil_images = []
         mean = torch.tensor([0.485, 0.456, 0.406], device=device).view(3, 1, 1)
@@ -1164,6 +1228,9 @@ class CoVLAAgentPaper(nn.Module):
         # Project to LLM space
         vision_embeds = self.vision_projection(patch_tokens)  # (B, T, P, llm_dim)
         
+        if self.shared_vae:
+            vision_embeds = vision_embeds + self.spatial_position.to(vision_embeds.dtype)
+
         # Concatenate all frame tokens: (batch, num_frames * num_patches, llm_dim)
         # Order: [frame_t-2, frame_t-1, frame_t] (oldest to newest)
         fused_features = vision_embeds.view(batch_size, num_frames * num_patches, -1)
@@ -1334,6 +1401,13 @@ class CoVLAAgentPaper(nn.Module):
         if self.use_diffusion_trajectory:
             result.update(result_diffusion)
         
+        if self.use_world_model:
+            world_hidden = query_outputs[:, self.num_trajectory_queries:, :]
+            pred_world = self.world_head(world_hidden.float()).float()
+            if self.shared_vae:
+                pred_world = pred_world.transpose(1, 2).reshape(batch_size, -1, self.grid_size, self.grid_size)
+                result['pred_world_latent'] = pred_world
+
         # Calculate losses if training (trajectories provided)
         if trajectories is not None:
             # Task 2: Trajectory — MSE (MLP) or noise prediction (diffusion)
@@ -1387,16 +1461,14 @@ class CoVLAAgentPaper(nn.Module):
             result['r2_loss'] = r2_loss
             
             if self.use_world_model:
-                world_query_outputs = query_outputs[:, self.num_trajectory_queries:, :]
-                current_frame = images[:, -1]
-                gt_world = self.encode_clip_patch_features(next_images)
-                pred_world = self.world_head(world_query_outputs.float()).float()
-                if pred_world.shape[1] != gt_world.shape[1]:
-                    raise RuntimeError(
-                        f"world patch query count {pred_world.shape[1]} != target patch count {gt_world.shape[1]}"
-                    )
+                if next_images is None:
+                    raise ValueError("World-model training requires next_images")
+                encode_target = self._vae_world_target if self.shared_vae else self.encode_clip_patch_features
+                gt_world = encode_target(next_images)
+                cur_world = encode_target(images[:, -1])
+                if pred_world.shape != gt_world.shape:
+                    raise ValueError(f"World prediction {pred_world.shape} != target {gt_world.shape}")
                 world_loss = F.smooth_l1_loss(pred_world, gt_world)
-                cur_world = self.encode_clip_patch_features(current_frame)
                 world_baseline = F.smooth_l1_loss(cur_world, gt_world)
                 result['world_loss'] = world_loss
                 result['world_baseline'] = world_baseline.detach()
@@ -1430,16 +1502,17 @@ class CoVLAAgentPaper(nn.Module):
         batch_size = images.shape[0]
         dtype = next(self.language_model.parameters()).dtype
         
-        # 1. Encode all frames with CLIP and project to LLM space
+        # 1. Encode all frames and project to LLM space
         vision_embeds = self.encode_temporal_images(images).to(device=device, dtype=dtype)
         
         # 2. Add ego state embedding
         speed_embeds = self.speed_embedding(ego_state.float().to(device))
         speed_embeds = speed_embeds.to(device=device, dtype=dtype).unsqueeze(1)
         
-        # 3. Add nav command embedding (always required)
-        nav_embeds = self.nav_cmd_embedding(nav_cmd_idx.to(device))
-        nav_embeds = nav_embeds.to(device=device, dtype=dtype).unsqueeze(1)
+        prefix = [vision_embeds, speed_embeds]
+        if self.use_nav_cmd and nav_cmd_idx is not None:
+            nav_embeds = self.nav_cmd_embedding(nav_cmd_idx.to(device))
+            prefix.append(nav_embeds.to(device=device, dtype=dtype).unsqueeze(1))
         
         # 4. Use SAME prompt as training (must match forward()); CoT always on
         prompt = "USER: <image> List critical objects (e.g. lead vehicle, traffic lights) and describe the traffic scene. ASSISTANT: "
@@ -1451,7 +1524,7 @@ class CoVLAAgentPaper(nn.Module):
         prompt_embeds = self.language_model.get_input_embeddings()(prompt_inputs.input_ids).to(device=device, dtype=dtype)
         
         # 5. Combine: [Vision] + [Speed] + [Nav] + [Prompt] (matches training forward())
-        combined_embeds = torch.cat([vision_embeds, speed_embeds, nav_embeds, prompt_embeds], dim=1)
+        combined_embeds = torch.cat(prefix + [prompt_embeds], dim=1)
         attention_mask = torch.ones(batch_size, combined_embeds.shape[1], device=device)
         
         # 5. Generate using HuggingFace generate() with inputs_embeds
@@ -1552,6 +1625,8 @@ class CoVLAAgentPaper(nn.Module):
             'trajectory': trajectory,
             'caption': caption_for_trajectory,
         }
+        if 'pred_world_latent' in output:
+            out['pred_world_latent'] = output['pred_world_latent']
         if self.use_diffusion_trajectory and output.get('diffusion_cond') is not None:
             out['diffusion_cond'] = output['diffusion_cond']
         return out
@@ -2289,6 +2364,7 @@ class CoVLATrainerPaper:
         print(header)
         print("-" * len(header))
         
+        os.makedirs(self.config.output_dir, exist_ok=True)
         best_ade = float('inf')
         self._epoch_summaries = []  # Store for reprinting after clear_output
         
@@ -2305,6 +2381,11 @@ class CoVLATrainerPaper:
                     or epoch == num_epochs - 1
                 )
                 val_metrics = self.evaluate(val_loader, compute_r2=compute_r2)
+                if self.model.shared_vae and self.model.use_world_model:
+                    visualize_vae_prediction(
+                        self.model, val_dataset[0],
+                        os.path.join(self.config.output_dir, f"world_epoch_{epoch_1based:02d}.png"),
+                    )
                 self.history['val_loss'].append(val_metrics['loss'])
                 self.history['val_ade'].append(val_metrics['ade'])
                 self.history['val_fde'].append(val_metrics['fde'])
@@ -2342,7 +2423,7 @@ class CoVLATrainerPaper:
                 # Save best model
                 if val_metrics['ade'] < best_ade:
                     best_ade = val_metrics['ade']
-                    self.model.save_trainable("covla_best.pt")
+                    self.model.save_trainable(os.path.join(self.config.output_dir, "covla_best.pt"))
             else:
                 summary = (f"{epoch+1:<6}{train_metrics['loss']:<10.4f}"
                           f"{train_metrics['trajectory_loss']:<10.4f}"
@@ -2362,7 +2443,7 @@ class CoVLATrainerPaper:
                         print(f"      diff ε-MSE by t-bin (low t → high t): [{', '.join(parts)}]")
             
             # Save checkpoint each epoch
-            self.model.save_trainable(f"covla_epoch_{epoch+1}.pt")
+            self.model.save_trainable(os.path.join(self.config.output_dir, f"covla_epoch_{epoch+1}.pt"))
             
             # Step LR scheduler
             self.scheduler.step()
@@ -2408,6 +2489,55 @@ def load_model(path: str = "covla_trainable.pt", device: str = "cuda") -> CoVLAA
 # =============================================================================
 # Visualization (following tutorial.ipynb style)
 # =============================================================================
+
+@torch.no_grad()
+def visualize_vae_prediction(model, sample, save_path=None):
+    """Predict from camera history; use the held-out frame only for the two reference panels."""
+    import matplotlib.pyplot as plt
+
+    prediction = model.predict(sample['images'], sample['ego_state'], sample['nav_cmd_idx'])
+    future = sample['next_image'].unsqueeze(0).to(prediction['pred_world_latent'].device)
+    gt_latent = model._vae_world_target(future)
+    recon, pred = model.decode_world_latent(torch.cat([gt_latent, prediction['pred_world_latent']]))
+    gt = model._camera_rgb(future)[0]
+    offset = model.config.world_frame_offset * 0.5
+    fig, axes = plt.subplots(1, 3, figsize=(10, 4), constrained_layout=True)
+    for ax, image, title in zip(axes, (gt, recon, pred),
+                                (f"GT next frame (+{offset:g} s)", "Frozen VAE reconstruction", "Model prediction")):
+        ax.imshow(image.permute(1, 2, 0).cpu().numpy())
+        ax.set_title(title)
+        ax.axis("off")
+    if save_path is not None:
+        fig.savefig(save_path)
+    plt.show()
+    plt.close(fig)
+
+
+@torch.no_grad()
+def score_driving_predictions(model, dataset, seed=0):
+    """Score sampled trajectories with predicted captions on the same ordered validation clips."""
+    if not len(dataset):
+        raise ValueError("Cannot score an empty dataset")
+    errors = []
+    rgb_errors = []
+    with torch.random.fork_rng():
+        for idx in range(len(dataset)):
+            sample = dataset[idx]
+            torch.manual_seed(seed + idx)
+            prediction = model.predict(sample['images'], sample['ego_state'], sample['nav_cmd_idx'])
+            distances = np.linalg.norm(prediction['trajectory'] - sample['trajectory'].numpy(), axis=1)
+            errors.append((distances.mean(), distances[-1]))
+            if 'pred_world_latent' in prediction:
+                predicted = model.decode_world_latent(prediction['pred_world_latent']).cpu()
+                target = model._camera_rgb(sample['next_image'][None])
+                current = model._camera_rgb(sample['images'][-1:])
+                rgb_errors.append((F.l1_loss(predicted, target).item(), F.l1_loss(current, target).item()))
+    ade, fde = np.mean(errors, axis=0)
+    metrics = {'clips': len(errors), 'ADE (m)': ade, 'FDE (m)': fde}
+    if rgb_errors:
+        metrics['RGB MAE'], metrics['Copy-last RGB MAE'] = np.mean(rgb_errors, axis=0)
+    return metrics
+
 
 def device_to_camera(P_device: np.ndarray, extrinsic_matrix: np.ndarray) -> np.ndarray:
     """Convert device coordinates to camera coordinates."""
