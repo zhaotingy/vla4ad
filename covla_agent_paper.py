@@ -2076,13 +2076,22 @@ class CoVLATrainerPaper:
         # Get physics trajectory (always available like gt_traj)
         traj_physics = batch['trajectory_physics'][0].cpu().numpy()
         
-        # Create figure: 2x2 panels [First Frame | Current Frame | Next Frame | Bird's Eye View]
         has_diff_viz = self.model.config.use_diffusion_trajectory and output.get('diffusion_t') is not None
-        fig, axes = plt.subplots(2, 2, figsize=(12, 10))
-        axes = axes.flatten()
-        
-        # Top-left: First frame (t-1s)
-        ax1 = axes[0]
+        pred_world = eval_output.get('pred_world_latent')
+        if pred_world is not None:
+            fig, axes = plt.subplots(2, 3, figsize=(20, 10))
+            ax1, ax2, ax3 = axes[0]
+            _plot_vae_frames(axes[1], self.model, next_images, pred_world, caption_source="GT caption")
+        else:
+            fig, axes = plt.subplots(2, 2, figsize=(12, 10))
+            ax1, ax2, ax_next, ax3 = axes.flat
+            if next_images is not None:
+                with Image.open(batch['next_image_path'][0]) as img:
+                    ax_next.imshow(img.convert('RGB'))
+                offset = self.model.config.world_frame_offset * 0.5
+                ax_next.set_title(f"Next frame (+{offset:g} s)")
+            ax_next.axis('off')
+
         ax1.imshow(first_frame)
         ax1.set_title(f"First Frame (t-1s)")
         ax1.axis('off')
@@ -2099,8 +2108,7 @@ class CoVLATrainerPaper:
             x_t_viz = output['diffusion_x_t'][0].cpu().numpy()
             diff_title_extra = f" | t={diff_ti}/{diff.num_timesteps} sig={s_w:.2f} noise={n_w:.2f} ᾱT={sqrt_acp_arr[-1]**2:.3f}"
         
-        # Top-right: Current frame with trajectory
-        ax2 = axes[1]
+        # Current frame with trajectory
         plot_trajectory_on_image(last_frame, gt_traj, extrinsic, intrinsic, color='green', label='GT', ax=ax2, imshow_frame=True)
         pred_lbl = "Pred (x0_hat)" if self.model.config.use_diffusion_trajectory else "Pred"
         plot_trajectory_on_image(last_frame, pred_traj, extrinsic, intrinsic, color='red', label=pred_lbl, ax=ax2, imshow_frame=False)
@@ -2133,16 +2141,7 @@ class CoVLATrainerPaper:
             f"Current Frame | Nav: {nav_cmd} | ADE {ade:.2f}m | FDE {fde:.2f}m | {ego['vEgo']:.1f} m/s{samp_note}{world_note}"
         )
         
-        # Bottom-left: Next frame (world model target)
-        ax_next = axes[2]
-        next_frame = np.array(Image.open(batch['next_image_path'][0]).convert('RGB'))
-        offset = getattr(self.model.config, 'world_frame_offset', 1)
-        ax_next.imshow(next_frame)
-        ax_next.set_title(f"Next Frame (world target, t+{offset}×0.5s){world_note}")
-        ax_next.axis('off')
-        
-        # Bottom-right: Bird's eye view
-        ax3 = axes[3]
+        # Bird's eye view
         ax3.plot(gt_traj[:, 0], gt_traj[:, 1], 'g-o', markersize=5, label='GT')
         ax3.plot(pred_traj[:, 0], pred_traj[:, 1], 'r-o', markersize=5, label=pred_lbl)
         if teacher_traj is not None:
@@ -2491,22 +2490,27 @@ def load_model(path: str = "covla_trainable.pt", device: str = "cuda") -> CoVLAA
 # =============================================================================
 
 @torch.no_grad()
+def _plot_vae_frames(axes, model, future, pred_world, caption_source):
+    gt_latent = model._vae_world_target(future)
+    recon, pred = model.decode_world_latent(torch.cat([gt_latent, pred_world]))
+    gt = model._camera_rgb(future)[0]
+    offset = model.config.world_frame_offset * 0.5
+    for ax, image, title in zip(axes, (gt, recon, pred),
+                                (f"GT next frame (+{offset:g} s)", "Frozen VAE reconstruction", f"Model prediction ({caption_source})")):
+        ax.imshow(image.permute(1, 2, 0).cpu().numpy())
+        ax.set_title(title)
+        ax.axis("off")
+
+
+@torch.no_grad()
 def visualize_vae_prediction(model, sample, save_path=None):
     """Predict from camera history; use the held-out frame only for the two reference panels."""
     import matplotlib.pyplot as plt
 
     prediction = model.predict(sample['images'], sample['ego_state'], sample['nav_cmd_idx'])
     future = sample['next_image'].unsqueeze(0).to(prediction['pred_world_latent'].device)
-    gt_latent = model._vae_world_target(future)
-    recon, pred = model.decode_world_latent(torch.cat([gt_latent, prediction['pred_world_latent']]))
-    gt = model._camera_rgb(future)[0]
-    offset = model.config.world_frame_offset * 0.5
     fig, axes = plt.subplots(1, 3, figsize=(10, 4), constrained_layout=True)
-    for ax, image, title in zip(axes, (gt, recon, pred),
-                                (f"GT next frame (+{offset:g} s)", "Frozen VAE reconstruction", "Model prediction")):
-        ax.imshow(image.permute(1, 2, 0).cpu().numpy())
-        ax.set_title(title)
-        ax.axis("off")
+    _plot_vae_frames(axes, model, future, prediction['pred_world_latent'], caption_source="generated caption")
     if save_path is not None:
         fig.savefig(save_path)
     plt.show()

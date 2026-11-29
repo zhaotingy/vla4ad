@@ -34,7 +34,10 @@ Start with a fresh model or resume a matching VAE checkpoint. The default backbo
 At 224 × 224, each input frame contributes 784 tokens from the frozen Stable Diffusion
 VAE encoder's 512-channel mid-block. The existing waypoint head predicts the trajectory.
 The world head predicts the four-channel posterior mean of the frame 0.5 seconds ahead.
-After each validation epoch the trainer displays and saves `world_epoch_XX.png` with
+The training preview shows the actual next frame, frozen VAE reconstruction, and
+model prediction alongside the waypoint plots every `train_viz_interval` batches
+(default 250, starting at step 0). It uses the current training sample and its GT caption.
+After each validation epoch the trainer also displays and saves `world_epoch_XX.png` with
 the actual next frame, its frozen VAE reconstruction, and the model prediction.
 
 Use `score_driving_predictions(model, val_dataset)` on both trained models for
