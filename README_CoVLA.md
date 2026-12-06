@@ -25,6 +25,25 @@ history = trainer.train(train_dataset, val_dataset, num_epochs=4)
 generate_eval_images(model, val_dataset, "eval", num_frames=100)
 ```
 
+### Shared VAE experiment
+
+In the training notebook, select `visual_backbone="shared_vae"`, `use_world_model=True`,
+`world_loss_weight=2.0`, and a separate `output_dir` such as `runs/shared_vae`.
+Start with a fresh model or resume a matching VAE checkpoint. The default backbone is CLIP.
+
+At 224 × 224, each input frame contributes 784 tokens from the frozen Stable Diffusion
+VAE encoder's 512-channel mid-block. The existing waypoint head predicts the trajectory.
+The world head predicts the four-channel posterior mean of the frame 0.5 seconds ahead.
+The training preview shows the actual next frame, frozen VAE reconstruction, and
+model prediction alongside the waypoint plots every `train_viz_interval` batches
+(default 250, starting at step 0). It uses the current training sample and its GT caption.
+After each validation epoch the trainer also displays and saves `world_epoch_XX.png` with
+the actual next frame, its frozen VAE reconstruction, and the model prediction.
+
+Use `score_driving_predictions(model, val_dataset)` on both trained models for
+ADE/FDE with generated captions and sampled trajectories. For the VAE it also reports
+RGB mean absolute error in [0, 1] alongside the copy-last-frame baseline.
+
 ---
 
 ## Files
